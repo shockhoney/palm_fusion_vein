@@ -32,6 +32,10 @@ events.out.tfevents.*
 comparative_experiment/
 sem_CKD_student_mobilefacenet.py
 test-copy.py
+/make_gradcam_from_checkpoints.py
+/make_tsne_2x2_from_checkpoints.py
+/utils/datastage2.py
+/test
 
 !requirements.txt
 

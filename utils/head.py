@@ -18,13 +18,15 @@ class Arcface_Head(Module):
         self.th = math.cos(math.pi - m)
         self.mm = math.sin(math.pi - m) * m
 
-    def forward(self, input, label):
+    def forward(self, input, label=None):
         #  Feature Normalization
         input = F.normalize(input, p=2, dim=1)
         
         #  Weight Normalization
         weight = F.normalize(self.weight, p=2, dim=1)
         cosine  = F.linear(input, weight)
+        if label is None:
+            return self.s * cosine
 
         sine    = torch.sqrt((1.0 - torch.pow(cosine, 2)).clamp(0, 1))
         phi     = cosine * self.cos_m - sine * self.sin_m

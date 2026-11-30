@@ -25,6 +25,7 @@ from utils.head import Arcface_Head
 from models.stage1_mobileFacenet import MobileFaceNet
 from models.resnet18_encoder import ResNet18Encoder
 from models.stage2 import Stage2Fusion
+from ablation.teacher_fusion_ablation import TeacherFusionAblation
 from models.student_fusion import Stage2FusionStudent_BottleneckGate
 from test import (
     build_pair_scores,
@@ -36,6 +37,7 @@ from test import (
 )
 
 ARCH_VARIANTS = ("mobile_concat", "mobile_eca_concat", "mobile_gate", "mobile_eca_gate")
+FUSION_HEAD_VARIANTS = ("mobile_eca_gate", "mobile_eca_caf")
 
 
 class MobileFaceNetAblation(MobileFaceNet):
@@ -56,17 +58,22 @@ class ConcatLinearFusion(nn.Module):
         return F.normalize(fused, dim=1) if self.final_l2norm else fused
 
 
+def build_student_fusion(variant, feature_dim):
+    if variant == "mobile_eca_caf":
+        return TeacherFusionAblation(in_dim_global=feature_dim, variant="channel_adaptive"), "channel_adaptive"
+    if variant in {"mobile_gate", "mobile_eca_gate"}:
+        return Stage2FusionStudent_BottleneckGate(in_dim_global=feature_dim), "bottleneck_gate"
+    return ConcatLinearFusion(in_dim_global=feature_dim), "concat_linear"
+
+
 def evaluate_checkpoint(args):
     device = torch.device(args.device)
     checkpoint = safe_torch_load(args.ckpt, device)
-    use_eca = args.variant in {"mobile_eca_concat", "mobile_eca_gate"}
-    use_gate = args.variant in {"mobile_gate", "mobile_eca_gate"}
+    use_eca = "_eca_" in args.variant
     palm_net = MobileFaceNetAblation(input_channel=3, input_size=224, use_eca=use_eca).to(device)
     vein_net = MobileFaceNetAblation(input_channel=3, input_size=224, use_eca=use_eca).to(device)
-    fusion = (
-        Stage2FusionStudent_BottleneckGate(in_dim_global=256, out_dim_final=512, bottleneck=128, gate_hidden=32, final_l2norm=True)
-        if use_gate else ConcatLinearFusion(in_dim_global=256, out_dim_final=512, final_l2norm=True)
-    ).to(device)
+    fusion, _ = build_student_fusion(args.variant, palm_net.out_dim)
+    fusion = fusion.to(device)
     palm_net.load_state_dict(checkpoint["cnn_palm"])
     vein_net.load_state_dict(checkpoint["cnn_vein"])
     fusion.load_state_dict(checkpoint["fusion"])
@@ -239,7 +246,7 @@ def safe_torch_load(path, device):
 def main():
     parser = argparse.ArgumentParser("Distill MobileFaceNet student from ResNet18 teacher")
     parser.add_argument("--mode", choices=["train", "test"], default="train")
-    parser.add_argument("--variant", choices=[*ARCH_VARIANTS, "all"], required=True)
+    parser.add_argument("--variant", choices=[*ARCH_VARIANTS, "mobile_eca_caf", "all", "fusion_heads"], required=True)
     parser.add_argument("--train_list", type=str, default="data_txt/polyu_phase2_train.txt")
     parser.add_argument("--val_list", type=str, default="data_txt/polyu_phase2_val.txt")
     parser.add_argument("--teacher_ckpt", type=str, default="outputs/polyu_models/stage2_best.pth")
@@ -272,7 +279,7 @@ def main():
     parser.add_argument("--top_k", type=int, default=100)
     args = parser.parse_args()
     if args.mode == "test":
-        if args.variant == "all":
+        if args.variant in {"all", "fusion_heads"}:
             parser.error("Test one variant and checkpoint at a time")
         for name in ("ckpt", "palm_list", "vein_list", "pair_txt"):
             if not getattr(args, name):
@@ -280,14 +287,12 @@ def main():
         evaluate_checkpoint(args)
         return
 
-    if args.variant == "all":
+    if args.variant in {"all", "fusion_heads"}:
         if args.run_name:
-            parser.error("--run_name cannot be used with --variant all")
-        variant_index = sys.argv.index("--variant")
-        for variant in ARCH_VARIANTS:
-            child_args = sys.argv[1:].copy()
-            child_args[variant_index - 1:variant_index + 1] = ["--variant", variant]
-            subprocess.run([sys.executable, __file__, *child_args], cwd=ROOT, check=True)
+            parser.error("--run_name requires a single variant")
+        variants = ARCH_VARIANTS if args.variant == "all" else FUSION_HEAD_VARIANTS
+        for variant in variants:
+            subprocess.run([sys.executable, __file__, *sys.argv[1:], "--variant", variant], cwd=ROOT, check=True)
         return
 
     run_name = args.run_name or f"student_arch_{args.variant}_seed{args.seed}"
@@ -368,19 +373,19 @@ def main():
     # -------------------------
     # Student architecture ablation
     # -------------------------
-    use_eca = args.variant in {"mobile_eca_concat", "mobile_eca_gate"}
-    use_gate = args.variant in {"mobile_gate", "mobile_eca_gate"}
+    use_eca = "_eca_" in args.variant
     cnn_palm_S = MobileFaceNetAblation(input_channel=3, input_size=224, use_eca=use_eca).to(device)
     cnn_vein_S = MobileFaceNetAblation(input_channel=3, input_size=224, use_eca=use_eca).to(device)
     feat_dim_S = cnn_palm_S.out_dim
 
-    if use_gate:
-        fusion_S = Stage2FusionStudent_BottleneckGate(
-            in_dim_global=feat_dim_S, out_dim_final=512, bottleneck=128, gate_hidden=32, final_l2norm=True
-        ).to(device)
-    else:
-        fusion_S = ConcatLinearFusion(in_dim_global=feat_dim_S, out_dim_final=512, final_l2norm=True).to(device)
+    # Preserve the BGF run's classifier initialization and RNG state when swapping in CAF.
+    initial_variant = "mobile_eca_gate" if args.variant == "mobile_eca_caf" else args.variant
+    fusion_S, fusion_name = build_student_fusion(initial_variant, feat_dim_S)
     classifier_S = Arcface_Head(embedding_size=512, num_classes=num_classes, s=30.0, m=0.20).to(device)
+    if args.variant == "mobile_eca_caf":
+        with torch.random.fork_rng(devices=[]):
+            fusion_S, fusion_name = build_student_fusion(args.variant, feat_dim_S)
+    fusion_S = fusion_S.to(device)
 
     optimizer = torch.optim.AdamW(
         list(cnn_palm_S.parameters()) + list(cnn_vein_S.parameters()) +
@@ -522,8 +527,9 @@ def main():
                         "teacher_backbone": "resnet18",
                         "teacher_fusion": "stage2",
                         "student_backbone": "mobilefacenet",
-                        "student_fusion": "bottleneck_gate" if use_gate else "concat_linear",
+                        "student_fusion": fusion_name,
                         "student_arch": args.variant,
+                        "training_args": vars(args),
                         "cnn_palm": cnn_palm_S.state_dict(),
                         "cnn_vein": cnn_vein_S.state_dict(),
                         "fusion": fusion_S.state_dict(),
@@ -538,8 +544,9 @@ def main():
         "teacher_backbone": "resnet18",
         "teacher_fusion": "stage2",
         "student_backbone": "mobilefacenet",
-        "student_fusion": "bottleneck_gate" if use_gate else "concat_linear",
+        "student_fusion": fusion_name,
         "student_arch": args.variant,
+        "training_args": vars(args),
         "cnn_palm": cnn_palm_S.state_dict(),
         "cnn_vein": cnn_vein_S.state_dict(),
         "fusion": fusion_S.state_dict(),

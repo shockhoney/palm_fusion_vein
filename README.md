@@ -190,3 +190,61 @@ Use `--device cuda` for GPU profiling. Report the hardware, execution device, ba
 | Failure analysis and confidence plots | [reviewer_analysis.py](reviewer_analysis.py) |
 
 Each ablation script exposes its variants, dataset inputs and training or test arguments through `--help`.
+
+## 7. Supplementary experiments
+
+### Student fusion head comparison
+
+Use the same MobileFaceNet+ECA encoders, frozen teacher, data and full distillation objective for both runs. The two options are `mobile_eca_gate` (BGF) and `mobile_eca_caf` (the teacher's CAF module, with the same 512-dimensional output). CAF is evaluated without the teacher's separate cross-modal attention module. `--variant fusion_heads` runs both.
+
+~~~sh
+python ablation/student_architecture_ablation.py --variant fusion_heads --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/fusion_heads/tongji --seed 42 --epochs 200 --batch_size 32
+python ablation/student_architecture_ablation.py --mode test --variant mobile_eca_caf --ckpt outputs/fusion_heads/tongji/student_arch_mobile_eca_caf_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/fusion_heads/tongji/caf_seed42_test.csv
+~~~
+
+Use `mobile_eca_gate` and its checkpoint for the BGF test run. For CUMT-HMD, substitute the `CUMT` manifest prefix and the corresponding teacher and output paths.
+
+### Distillation baseline comparison
+
+`--variant comparison` runs `dkd`, `fgd`, `semckd`, `rkd`, `sp` and `full`. All variants use the same teacher checkpoint, BGF student, classification loss, split, augmentation, optimizer and validation EER checkpoint selection in a comparison run. The distillation terms use the same ramp-up schedule. `--variant all` runs the original objective ablations.
+
+RKD matches normalized pair distances and triplet angles on fused embeddings with a distance-to-angle weight ratio of 1:2. SP matches row-normalized Gram matrices on those embeddings. DKD uses the fused ArcFace logits. FGD assumes the full ROI is foreground and aligns final feature maps separately by modality. SemCKD aligns four intermediate feature maps per modality using learned cross-layer attention. FGD and SemCKD adapt the earlier repository implementations to the ResNet-18 and MobileFaceNet+ECA encoders.
+
+The default baseline loss multipliers are 1 for DKD, FGD, RKD and SP and 10 for SemCKD. Set `--lambda_baseline` on individual baseline runs to override these values. The checkpoint records the run arguments and selected multiplier.
+
+~~~sh
+python ablation/distillation_ablation.py --variant comparison --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/distill_comparison/tongji --seed 42 --epochs 200 --batch_size 32
+python ablation/distillation_ablation.py --mode test --variant rkd --ckpt outputs/distill_comparison/tongji/distill_rkd_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/distill_comparison/tongji/rkd_seed42_test.csv
+~~~
+
+Evaluate each variant with its own best-validation checkpoint and the same test manifests. For additional seeds or datasets, use the corresponding teacher checkpoint and keep it fixed across methods within each dataset and seed.
+
+### Scale-matched confidence weighting
+
+`--variant confidence_scale` runs the original `full` objective and two controls. In `rel_uniform_matched` every relational pair weight is 1. In `rel_confidence_matched` each confidence product is divided by the batch mean of the products. Both controls have mean pair weight 1. They use the same classification loss, confidence-weighted feature loss, teacher checkpoint, ramp-up and validation EER checkpoint selection. The two controls isolate pair reweighting at a common mean weight. Comparing the normalized confidence control with `full` examines the effect of the original batch-wide attenuation.
+
+~~~sh
+python ablation/distillation_ablation.py --variant confidence_scale --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/confidence_scale/tongji --seed 42 --epochs 200 --batch_size 32
+python ablation/distillation_ablation.py --mode test --variant rel_confidence_matched --ckpt outputs/confidence_scale/tongji/distill_rel_confidence_matched_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/confidence_scale/tongji/rel_confidence_matched_seed42_test.csv
+~~~
+
+Use the same test manifests for the other two checkpoints. Each run records the mean pair weight, raw relational loss and its weighted contribution to the objective in `relation_scale.csv`.
+
+### High-confidence teacher errors
+
+Run this audit with a frozen teacher checkpoint and the training and validation manifests for its classifier. Both splits use the deterministic evaluation transform. `--high_conf_threshold` defaults to 0.9.
+
+~~~sh
+python ablation/distillation_ablation.py --mode teacher_audit --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/teacher_audit/tongji --seed 42 --batch_size 32 --high_conf_threshold 0.9
+~~~
+
+`teacher_predictions.csv` records the true and predicted class, the margin-free maximum softmax probability, the probability assigned to the true class, and the label-aware confidence actually used in training. An error is flagged as high-confidence when the margin-free prediction is wrong and its confidence reaches the threshold. `teacher_confidence_audit.csv` summarizes error counts by split and the shares of distinct unordered pairs and confidence-product weight involving at least one flagged sample. These shares span each split. The training objective uses mini-batches with augmented views.
+
+### CPU inference timing
+
+~~~sh
+python lightweight_metrics.py --model teacher --device cpu --threads 1 --batch_size 1 --input_size 224 --warmup 50 --iters 200
+python lightweight_metrics.py --model student --device cpu --threads 1 --batch_size 1 --input_size 224 --warmup 50 --iters 200
+~~~
+
+`--threads` sets the intra-op thread count and uses one inter-op thread. Timing covers the two encoders and fusion head on preallocated input tensors. Record the CPU, thread count, batch size, mean, median and 95th-percentile latency. The script accepts `--ckpt` to load trained weights before measurement.

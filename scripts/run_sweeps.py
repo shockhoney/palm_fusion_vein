@@ -27,7 +27,7 @@ def main():
         for seed in args.seeds:
             run_name = f"{args.dataset}_bs{batch_size}_seed{seed}"
             cmd = [
-                sys.executable, "train_s_vkd.py",
+                sys.executable, "train_student.py",
                 "--train_list", train_list,
                 "--val_list", val_list,
                 "--teacher_ckpt", args.teacher_ckpt,

@@ -195,7 +195,7 @@ def train_phase1(model, config, writer, model_name, feat_dim):
     # scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer,milestones=[int(0.5 * config.p1_epochs),int(0.75 * config.p1_epochs)], gamma=0.1)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.p1_epochs)
     early_stop = EarlyStopping(patience=config.p1_patience)
-    best_acc = 0.0 
+    best_acc = float("-inf")
 
     for epoch in range(config.p1_epochs):
         model.train()
@@ -314,7 +314,7 @@ def train_phase2(cnn_palm, cnn_vein, config, writer, feat_dim, local_dim):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.p2_epochs)
 
     early_stop = EarlyStopping(patience=config.p2_patience)
-    best_acc = 0.0
+    best_acc = float("-inf")
  
     for epoch in range(config.p2_epochs):
         cnn_palm.train()

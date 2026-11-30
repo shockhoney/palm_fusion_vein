@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 import cv2
 import numpy as np
@@ -1062,5 +1063,31 @@ def main():
     #     batch_extract_roi_circle_rgb(folder)
     else:
         print("无效选择")
+def cli():
+    parser = argparse.ArgumentParser(description="Extract infrared palm ROIs with the distance-transform method.")
+    parser.add_argument("-i", "--input", type=Path, help="Input image or directory of images")
+    parser.add_argument("-o", "--output", type=Path, default=Path("roi_extraction_results_ir"))
+    args = parser.parse_args()
+    if args.input is None:
+        main()
+        return
+
+    input_root = args.input if args.input.is_dir() else args.input.parent
+    candidates = args.input.rglob("*") if args.input.is_dir() else [args.input]
+    images = sorted(path for path in candidates if path.is_file()
+                    and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"})
+    if not images:
+        parser.error(f"No input images found: {args.input}")
+
+    success_count = 0
+    for path in images:
+        output_dir = args.output / path.relative_to(input_root).parent
+        output_dir.mkdir(parents=True, exist_ok=True)
+        success_count += extract_roi_with_inner_circle_ir(path, output_dir)
+    print(f"ROI crops written: {success_count}/{len(images)}")
+    if success_count < len(images):
+        parser.exit(1, "One or more input images did not produce an ROI.\n")
+
+
 if __name__ == "__main__":
-    main()
+    cli()

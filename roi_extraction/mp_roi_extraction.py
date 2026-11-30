@@ -66,8 +66,8 @@ def extract_palm_roi(image, hand_landmarks, scale=0.6, padding=5):
     
     return roi, (x_min, y_min, x_max - x_min, y_max - y_min)
 
-def process_single_image(image_path, detector, output_dir, scale=0.6, padding=5, 
-                         save_landmarks=True, save_roi=True):
+def process_single_image(image_path, detector, output_dir, scale=0.6, padding=5,
+                         save_landmarks=True, save_roi=True, relative_dir=Path()):
     try:
         img = cv2.imread(image_path)
         if img is None:
@@ -86,7 +86,7 @@ def process_single_image(image_path, detector, output_dir, scale=0.6, padding=5,
         saved_files = 0
         
         if save_landmarks:
-            landmarks_dir = os.path.join(output_dir, "landmarks")
+            landmarks_dir = Path(output_dir) / "landmarks" / relative_dir
             os.makedirs(landmarks_dir, exist_ok=True)
             annotated = draw_landmarks_on_image(img_rgb, detection_result)
             landmark_path = os.path.join(landmarks_dir, f"{base_name}_landmarks.jpg")
@@ -94,7 +94,7 @@ def process_single_image(image_path, detector, output_dir, scale=0.6, padding=5,
                 saved_files += 1
         
         if save_roi and num_hands > 0:
-            roi_dir = os.path.join(output_dir, "roi")
+            roi_dir = Path(output_dir) / "roi" / relative_dir
             os.makedirs(roi_dir, exist_ok=True)
             for idx, hand_lm in enumerate(detection_result.hand_landmarks):
                 roi, bbox = extract_palm_roi(img_rgb, hand_lm, scale, padding)
@@ -109,8 +109,8 @@ def process_single_image(image_path, detector, output_dir, scale=0.6, padding=5,
     except Exception as e:
         return False, 0, 0
 
-def batch_process(input_path, output_dir, model_path, scale=0.6, padding=5, 
-                  save_landmarks=True, save_roi=True, num_hands=2):
+def batch_process(input_path, output_dir, model_path, scale=0.6, padding=5,
+                  save_landmarks=True, save_roi=True, num_hands=2, preserve_tree=False):
 
     detector = None
     try:
@@ -159,7 +159,8 @@ def batch_process(input_path, output_dir, model_path, scale=0.6, padding=5,
         if not image_files:
             return None
         
-        unique_image_files = list(set(image_files))
+        unique_image_files = sorted(set(image_files))
+        input_root = input_path_obj if input_path_obj.is_dir() else input_path_obj.parent
         
         os.makedirs(output_dir, exist_ok=True)
         
@@ -177,8 +178,9 @@ def batch_process(input_path, output_dir, model_path, scale=0.6, padding=5,
         )
         
         for img_path in pbar:
-            success, num, saved = process_single_image(img_path, detector, output_dir, 
-                                                       scale, padding, save_landmarks, save_roi)
+            relative_dir = Path(img_path).relative_to(input_root).parent if preserve_tree else Path()
+            success, num, saved = process_single_image(img_path, detector, output_dir,
+                                                       scale, padding, save_landmarks, save_roi, relative_dir)
             if success:
                 success_count += 1
                 total_hands += num
@@ -189,20 +191,22 @@ def batch_process(input_path, output_dir, model_path, scale=0.6, padding=5,
             del detector
     
 def main():
-    parser = argparse.ArgumentParser(description='roi_extraction:')
-    parser.add_argument('-i', '--input', required=True, help='输入图像/文件夹路径')
-    parser.add_argument('-o', '--output', default='roi_output', help='输出目录（默认: roi_output）')
+    parser = argparse.ArgumentParser(description="Extract palm ROIs using MediaPipe Hand Landmarker.")
+    parser.add_argument("-i", "--input", required=True, help="Input image or directory of images")
+    parser.add_argument("-o", "--output", default="roi_output", help="Output directory")
+    parser.add_argument("--model-path", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "models" / "hand_landmarker.task")
+    parser.add_argument("--preserve-tree", action="store_true", help="Keep input subdirectories in the output")
+    parser.add_argument("--roi-only", action="store_true", help="Write ROI crops without landmark overlays")
     args = parser.parse_args()
     
-    model_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        'models', 'hand_landmarker.task'
-    )  
-    result = batch_process(args.input, args.output, model_path, 
-                 scale=0.6, padding=5, save_landmarks=True, 
-                 save_roi=True, num_hands=2)
-    if result:
-        print(f"\n最终统计: 成功={result[0]}, 手部={result[1]}, 文件={result[2]}")
+    if not args.model_path.is_file():
+        parser.error(f"Hand Landmarker model not found: {args.model_path}")
+    result = batch_process(args.input, args.output, str(args.model_path),
+                           save_landmarks=not args.roi_only, preserve_tree=args.preserve_tree)
+    if not result or result[2] == 0:
+        parser.exit(1, "No output files were produced. Check the input images and model.\n")
+    print(f"\nImages processed: {result[0]}, hands detected: {result[1]}, files written: {result[2]}")
 
 if __name__ == "__main__":
     main()

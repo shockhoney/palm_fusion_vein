@@ -1,31 +1,58 @@
 # Palmprint and Palm-Vein Fusion Verification
 
-This repository implements a two-stage ResNet-18 fusion teacher and a MobileFaceNet student for palmprint and palm-vein verification. It includes ROI extraction, deterministic dataset splits, model definitions, training, knowledge distillation, and verification on held-out palm classes.
+This repository implements an asymmetric teacher-student framework for lightweight palmprint and palm-vein verification via cross-modal fusion and confidence-weighted knowledge distillation. The teacher combines dual-branch ResNet-18 encoders with symmetric Cross-Modal Attention (CMA) and Channel-Adaptive Fusion (CAF); the lightweight student combines dual-branch MobileFaceNet+ECA encoders with Bottleneck-Gated Fusion (BGF).
 
-## 1. Set up a clean environment
+## Repository Structure
 
-Clone the repository and run the commands below from its root. Use a 64-bit Conda installation on Windows or Linux. On Windows, run the commands in Anaconda Prompt or a Conda-initialized PowerShell.
+```text
+.
+├── models/
+│   ├── resnet18_encoder.py               # Teacher ResNet-18 branch encoder
+│   ├── stage1_mobileFacenet.py           # Student MobileFaceNet + ECA branch encoder
+│   ├── stage2.py                         # Teacher fusion module (CMA + CAF)
+│   └── student_fusion.py                 # Student Bottleneck-Gated Fusion (BGF) head
+├── utils/
+│   ├── datasets_txt.py                   # Single-modality and paired dataset loaders
+│   ├── head.py                           # ArcFace classification head
+│   ├── metrics.py                        # EER, ROC/AUC, and TAR@FAR verification metrics
+│   └── protocol_stats.py                 # Identity split and genuine/impostor pair statistics
+├── ablation/
+│   ├── teacher_fusion_ablation.py        # Teacher fusion module ablation (CMA / CAF)
+│   ├── student_architecture_ablation.py  # Student encoder & fusion head ablation (ECA / BGF / CAF)
+│   └── distillation_ablation.py          # KD objective, confidence-scale, and KD baseline comparisons
+├── prepare_data_txt.py                   # Deterministic identity-disjoint split generator
+├── train_teacher.py                      # Stage 1 (unimodal) & Stage 2 (fusion) teacher training
+├── train_student.py                      # Stage 3 confidence-weighted feature & relational KD training
+├── test.py                               # Open-set verification evaluation (unimodal & fused)
+├── lightweight_metrics.py                # Params, FLOPs, FP32 size, and GPU/CPU latency benchmark
+├── make_tsne_2x2_from_checkpoints.py     # 2x2 t-SNE feature distribution visualization
+├── make_gradcam_from_checkpoints.py      # Teacher vs. student Grad-CAM response visualization
+├── requirements.txt                      # Python dependencies
+└── README.md
+```
+
+## 1. Environment Setup
+
+Create a Python 3.11 Conda environment and run all commands from the repository root:
 
 ```sh
-git clone https://github.com/shockhoney/palm_fusion_vein.git
-cd palm_fusion_vein
 conda create -n pvf python=3.11 pip -y
 conda activate pvf
 ```
 
-Install one of the following matching PyTorch and Torchvision builds.
+Install a matching PyTorch and Torchvision build:
 
 ```sh
-# CUDA 11.8, for an NVIDIA GPU with a compatible driver
+# CUDA 11.8 (NVIDIA GPU)
 python -m pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu118
 ```
 
 ```sh
-# CPU
+# CPU only
 python -m pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cpu
 ```
 
-Then install the project dependencies and check the environment.
+Install the remaining dependencies and verify the environment:
 
 ```sh
 python -m pip install -r requirements.txt
@@ -36,215 +63,174 @@ python train_student.py --help
 python test.py --help
 ```
 
-The training scripts select CUDA when available. For details on wheel and driver compatibility, see the [PyTorch installation matrix](https://pytorch.org/get-started/previous-versions/#v271).
+## 2. Dataset Layout
 
-## 2. Prepare the input images
-
-Obtain the datasets from their providers and follow their access terms. The training pipeline expects cropped regions of interest (ROIs) arranged as shown below. Use the same relative filenames for matching palmprint and palm-vein samples. Keep image names and directories free of spaces because the manifests use whitespace-separated fields.
+Obtain the datasets from their providers and place the prepared ROI images under `data/` using the structure below. Matching palmprint and palm-vein samples must share the same relative filenames (without spaces in filenames or directory names). Tongji, PolyU, and CUMT-HMD use their official ROI images; CASIA uses offline-extracted ROIs.
 
 | Dataset | Expected layout under `data/` | Reference source |
 | --- | --- | --- |
-| CASIA Multispectral | `CASIA/vi/<person>_<side>/` and `CASIA/ir/<person>_<side>/`, for example `001_l/001_l_01_roi.jpg` under both roots | [CASIA dataset page](https://biometrics.idealtest.org/dbDetailForUser.do?id=5#/datasetDetail/6) |
-| CUMT-HMD | `CUMT/palmprint/<palm>/` and `CUMT/palmvein/<palm>/`, for example `001/001_0.jpg` | [Dataset paper and access link](https://html.rhhz.net/tis/html/202310002.htm) |
-| PolyU Multispectral | `PolyU/Red/<palm>/` for palmprint and `PolyU/NIR/<palm>/` for palm vein. Preserve the ROI file names, for example `0001/1_01_s.jpg` | [PolyU release documentation](https://archive.ph/3ka1f) |
-| Tongji | `tongji/palm_session1/<palm>/`, `tongji/palm_session2/<palm>/`, `tongji/vein_session1/<palm>/`, and `tongji/vein_session2/<palm>/`, for example `0001/01.bmp` | [Palmprint release](https://cslinzhang.github.io/ContactlessPalm/) and [palm-vein dataset paper](https://www.mdpi.com/2073-8994/10/4/78) |
+| CASIA Multispectral | `CASIA/vi/<person>_<side>/` and `CASIA/ir/<person>_<side>/`, e.g., `001_l/001_l_01_roi.jpg` | [CASIA dataset page](https://biometrics.idealtest.org/dbDetailForUser.do?id=5#/datasetDetail/6) |
+| CUMT-HMD | `CUMT/palmprint/<palm>/` and `CUMT/palmvein/<palm>/`, e.g., `001/001_0.jpg` | [Dataset paper and access link](https://html.rhhz.net/tis/html/202310002.htm) |
+| PolyU Multispectral | `PolyU/Red/<palm>/` (palmprint) and `PolyU/NIR/<palm>/` (palm vein), e.g., `0001/1_01_s.jpg` | [PolyU release documentation](https://archive.ph/3ka1f) |
+| Tongji | `tongji/palm_session1/<palm>/`, `tongji/palm_session2/<palm>/`, `tongji/vein_session1/<palm>/`, and `tongji/vein_session2/<palm>/`, e.g., `0001/01.bmp` | [Palmprint release](https://cslinzhang.github.io/ContactlessPalm/) and [palm-vein dataset paper](https://www.mdpi.com/2073-8994/10/4/78) |
 
-For flat Tongji ROI files that follow the official five-digit image numbering, group each block of ten images into a four-digit palm directory. In each session root, `00001.bmp` becomes `0001/01.bmp`, `00010.bmp` becomes `0001/10.bmp`, and `00011.bmp` becomes `0002/01.bmp`. Apply the same numbering to both modalities and keep the two sessions separate.
+For flat Tongji ROI files following the official five-digit numbering, group each block of 10 images into a four-digit palm directory per session (`00001.bmp` -> `0001/01.bmp`, `00010.bmp` -> `0001/10.bmp`, `00011.bmp` -> `0002/01.bmp`) for both modalities.
 
-### ROI extraction from full-hand images
+## 3. Generate and Verify Dataset Splits
 
-Use the supplied ROI images when available. The following scripts provide the released ROI extraction procedures for full-hand inputs. They run in a separate environment because the pinned MediaPipe build requires NumPy 1.x.
-
-```sh
-conda create -n pvf-roi python=3.11 pip -y
-conda activate pvf-roi
-python -m pip install -r requirements-roi.txt
-python -m pip check
-```
-
-- [MediaPipe ROI extraction](roi_extraction/mp_roi_extraction.py) uses hand landmarks to locate the palm and writes JPEG crops under `<output>/roi/`. Download the [Hand Landmarker FP16 model, version 1](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) as `models/hand_landmarker.task` or pass its local path.
-- [Infrared ROI extraction](roi_extraction/trad_roi_extraction.py) segments the palm, locates its center using a distance transform, and writes `*_roi_circle.jpg`. Its command-line mode preserves input subdirectories.
-
-```sh
-python roi_extraction/mp_roi_extraction.py --input raw/visible --output prepared/visible --model-path models/hand_landmarker.task --preserve-tree --roi-only
-python roi_extraction/trad_roi_extraction.py --input raw/infrared --output prepared/infrared
-conda activate pvf
-```
-
-Replace the example input paths with your source directories. Place the crops in the dataset layout above, using the same filename for the two ROIs of a capture. For the reference experiments, use the corresponding prepared ROI images. Regenerated crops can differ in pixel content, and the split check below verifies the manifest records.
-
-## 3. Generate and verify the dataset splits
-
-Run [prepare_data_txt.py](prepare_data_txt.py) to create the single-modality and paired manifests. `--verify-reference` checks the SHA-256 fingerprint of each dataset's five generated manifests before writing them. The check includes relative paths, class labels and split assignments.
+Run [prepare_data_txt.py](prepare_data_txt.py) to generate single-modality and paired split manifests under `data_txt/`. Passing `--verify-reference` checks the SHA-256 fingerprint of each dataset's five generated manifests before writing them.
 
 ```sh
 # Generate all four reference splits
 python prepare_data_txt.py --verify-reference
 
-# Generate only the PolyU split
-python prepare_data_txt.py --dataset PolyU --verify-reference
+# Generate a single dataset split (e.g., tongji)
+python prepare_data_txt.py --dataset tongji --verify-reference
 ```
 
-By default, manifests are written to `data_txt/`. `--output-dir` can direct them to another folder. Each single-modality line contains `image_path class_label split`. Each paired line contains `palmprint_path palmvein_path class_label`. Images are paired by palm directory, session and filename. The generator uses the intersection of the two modality inventories.
+The split seed is fixed to `42`. For each dataset, 80% of sorted and shuffled groups are assigned to development (train/val) and 20% are held out for open-set testing. Within each training-side palm class with at least 4 pairs, `max(2, round(0.1 * pair_count))` pairs (capped at `pair_count - 1`) are allocated to validation.
 
-The split seed is `42`. The generator selects 80% of the sorted and shuffled groups for training and validation and holds the other groups out for testing. Within each training-side palm class with at least four pairs, it selects `max(2, round(0.1 * pair_count))` validation pairs, capped at `pair_count - 1`. Classes with fewer than four pairs contribute all their samples to training.
-
-| Dataset | Grouping unit for the test split | Train / validation / test palm classes | Train / validation / test paired samples |
+| Dataset | Test-split grouping unit | Train / Val / Test classes | Train / Val / Test pairs |
 | --- | --- | --- | --- |
-| CASIA | Participant prefix, keeping left and right palms together (80 train/validation participants, 20 test) | 160 / 160 / 40 | 640 / 320 / 240 |
-| CUMT-HMD | Participant via one recorded right palm per person (232 train/validation participants, 58 test) | 232 / 232 / 58 | 1,856 / 464 / 580 |
+| CASIA | Participant prefix (left & right palms together) | 160 / 160 / 40 | 640 / 320 / 240 |
+| CUMT-HMD | Participant (one right palm per subject) | 232 / 232 / 58 | 1,856 / 464 / 580 |
 | PolyU | Palm ID | 400 / 400 / 100 | 4,000 / 800 / 1,200 |
 | Tongji | Palm ID across both sessions | 480 / 480 / 120 | 8,640 / 960 / 2,400 |
 
-Training and validation share palm classes. Test palm classes are disjoint from both. The test split is also participant-disjoint for CASIA and CUMT-HMD. For PolyU and Tongji, participant-level disjointness remains unverified because the original public documentation leaves the correspondence between a participant's two palm IDs unspecified.
-
-Use [protocol_stats.py](utils/protocol_stats.py) to report class counts and genuine/impostor verification pairs. The `subjects` column counts distinct manifest labels, which are palm classes here.
+Use [utils/protocol_stats.py](utils/protocol_stats.py) to verify class counts, train/test disjointness, and genuine/impostor verification pair counts:
 
 ```sh
-python utils/protocol_stats.py --pair-list PolyU:train=data_txt/polyu_phase2_train.txt --pair-list PolyU:val=data_txt/polyu_phase2_val.txt --pair-list PolyU:test=data_txt/polyu_phase2_test.txt
+python utils/protocol_stats.py --pair-list tongji:train=data_txt/tongji_phase2_train.txt --pair-list tongji:val=data_txt/tongji_phase2_val.txt --pair-list tongji:test=data_txt/tongji_phase2_test.txt
 ```
 
-## 4. Model and training settings
+## 4. Training
 
-The teacher uses two ImageNet-initialized [ResNet-18 encoders](models/resnet18_encoder.py), [Stage2Fusion](models/stage2.py) and an [ArcFace head](utils/head.py). The student uses two [MobileFaceNet encoders with ECA](models/stage1_mobileFacenet.py), [bottleneck-gated fusion](models/student_fusion.py) with bottleneck width 128 and gate hidden width 32, and an ArcFace head. Both fusion modules output a 512-dimensional embedding.
+The teacher uses two ImageNet-initialized [ResNet-18 encoders](models/resnet18_encoder.py), [Stage2Fusion](models/stage2.py) (CMA + CAF), and an [ArcFace head](utils/head.py). The student uses two [MobileFaceNet+ECA encoders](models/stage1_mobileFacenet.py), [Stage2FusionStudent_BottleneckGate](models/student_fusion.py) (`bottleneck=128`, `gate_hidden=32`), and an ArcFace head. Both models produce 512-dimensional L2-normalized embeddings.
 
-| Stage | Optimization and batch size | Validation and checkpoint selection |
+| Stage | Optimization | Checkpoint Selection |
 | --- | --- | --- |
-| Teacher stage 1 | Train each modality separately for up to 50 epochs. Batch size 32. SGD, learning rate `1e-2`, momentum `0.9`, weight decay `1e-4`, cosine annealing. ArcFace scale `32`, margin `0.25`. | Select the highest validation classification accuracy. Early-stopping patience 15. |
-| Teacher stage 2 | Initialize from the stage 1 encoders and train fusion for up to 50 epochs. Batch size 32. Adam, encoder learning rate `1e-4`, fusion and classifier learning rate `1e-3`, weight decay `1e-4`, cosine annealing. ArcFace scale `30`, margin `0.20`. | Select the highest validation classification accuracy. Early-stopping patience 15. |
-| Student distillation | Freeze the teacher. AdamW, learning rate `1e-3`, weight decay `1e-4`. Classification, embedding and relational loss weights `1.0`, `2.0` and `2.0`, respectively. The distillation terms use teacher-confidence weighting and a 20-epoch ramp-up. ArcFace scale `30`, margin `0.20`. | Evaluate every five epochs in the example below. Select the lowest validation EER. |
+| Teacher Stage 1 | Unimodal training, up to 50 epochs, batch size 32, SGD (`lr=1e-2`, momentum `0.9`, weight decay `1e-4`), cosine annealing, ArcFace `s=32, m=0.25`. | Best validation classification accuracy (early-stopping patience 15). |
+| Teacher Stage 2 | Fusion fine-tuning from Stage 1 encoders, batch size 32, Adam (`enc_lr=1e-4`, `head_lr=1e-3`, weight decay `1e-4`), cosine annealing, ArcFace `s=30, m=0.20`. | Best validation classification accuracy (early-stopping patience 15). |
+| Student Stage 3 | Frozen teacher, AdamW (`lr=1e-3`, weight decay `1e-4`), `lambda_cls=1.0`, `lambda_emb=2.0`, `lambda_rel=2.0`, teacher-confidence weighting, 20-epoch linear ramp-up, ArcFace `s=30, m=0.20`. | Lowest validation EER (evaluated every 5 epochs). |
 
-Inputs are resized to `224 × 224`, converted to three-channel grayscale, and normalized with mean and standard deviation `0.5` per channel. Training uses rotation, translation and brightness/contrast jitter. Teacher validation uses milder random rotation and translation. Student validation and test evaluation use the deterministic resize, grayscale conversion and normalization.
+All inputs are resized to `224 x 224`, converted to three-channel grayscale, and normalized with mean `0.5` and std `0.5` per channel.
 
-### Download the teacher initialization
-
-The default path is `pretrain/resnet18_imagenet1k_v1.pth`. Download the [Torchvision ImageNet-1K V1 weights](https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.resnet18.html) using the command below. This is the generic encoder initialization. Full model checkpoints are produced by training.
+### Download ResNet-18 initialization weights
 
 ```sh
 python -c "from pathlib import Path; from torch.hub import download_url_to_file; p = Path('pretrain/resnet18_imagenet1k_v1.pth'); p.parent.mkdir(exist_ok=True); download_url_to_file('https://download.pytorch.org/models/resnet18-f37072fd.pth', str(p), hash_prefix='f37072fd')"
 ```
 
-### Train the teacher and student
+### Manifest prefixes
 
-The following PolyU commands use model seed `42`. The single-model student command uses 100 epochs and batch size 8. To train on another dataset, replace the manifest prefixes in the commands and use a separate run name and the corresponding teacher checkpoint.
+| Dataset | Single-modality prefix | Paired prefix |
+| --- | --- | --- |
+| CASIA | `CASIA` | `CASIA` |
+| CUMT-HMD | `CUMT` | `CUMT` |
+| PolyU | `PolyU` | `polyu` |
+| Tongji | `tongji` | `tongji` |
 
-| Dataset | Single-modality prefix | Paired prefix | `--dataset` in the sweeps script |
-| --- | --- | --- | --- |
-| CASIA | `CASIA` | `CASIA` | `CASIA` |
-| CUMT-HMD | `CUMT` | `CUMT` | `CUMT` |
-| PolyU | `PolyU` | `polyu` | `PolyU` |
-| Tongji | `tongji` | `tongji` | `tongji` |
-
-```sh
-python train_teacher.py --backbone resnet18 --pretrained_path pretrain/resnet18_imagenet1k_v1.pth --list_file_palm data_txt/PolyU_palmprint_list.txt --list_file_vein data_txt/PolyU_palmvein_list.txt --phase2_train data_txt/polyu_phase2_train.txt --phase2_val data_txt/polyu_phase2_val.txt --save_dir outputs/teacher_resnet18 --run_name PolyU_seed42 --seed 42
-```
-
-The teacher writes `cnn_palm_phase1_best_demo.pth`, `cnn_vein_phase1_best_demo.pth`, and `stage2_best.pth` to `outputs/teacher_resnet18/PolyU_seed42/`. Use a fresh run directory for a new experiment. `--skip_stage1` is available for reusing stage 1 checkpoints already stored in the run directory. To train with random initialization, pass `--pretrained_path=`.
+### Train teacher and student (Tongji example, seed 42)
 
 ```sh
-python train_student.py --train_list data_txt/polyu_phase2_train.txt --val_list data_txt/polyu_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/PolyU_seed42/stage2_best.pth --save_dir outputs/student_mobilefacenet --run_name PolyU_bs8_seed42 --seed 42 --epochs 100 --batch_size 8 --eval_every 5 --lr 0.001 --wd 0.0001 --lambda_cls 1.0 --lambda_emb 2.0 --lambda_rel 2.0 --ramp_epochs 20
+python train_teacher.py --backbone resnet18 --pretrained_path pretrain/resnet18_imagenet1k_v1.pth --list_file_palm data_txt/tongji_palmprint_list.txt --list_file_vein data_txt/tongji_palmvein_list.txt --phase2_train data_txt/tongji_phase2_train.txt --phase2_val data_txt/tongji_phase2_val.txt --save_dir outputs/teacher_resnet18 --run_name tongji_seed42 --seed 42
 ```
 
-The student run writes `student_best_distill.pth`, `student_last_distill.pth`, `val_metrics.csv`, `teacher_confidence_stats.csv`, `teacher_confidence_last_epoch.npy`, and TensorBoard logs. Use the best-validation checkpoint for held-out evaluation.
-
-### Sweep model seeds and batch sizes
+This writes `cnn_palm_phase1_best_demo.pth`, `cnn_vein_phase1_best_demo.pth`, and `stage2_best.pth` to `outputs/teacher_resnet18/tongji_seed42/`. Pass `--skip_stage1` to reuse existing Stage 1 checkpoints in the run directory.
 
 ```sh
-python scripts/run_sweeps.py --dataset PolyU --teacher_ckpt outputs/teacher_resnet18/PolyU_seed42/stage2_best.pth --save_dir outputs/sweeps --seeds 42 43 44 --batch_sizes 8 16 32 --epochs 200
-python scripts/summarize_runs.py --root outputs/sweeps
+python train_student.py --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/student_mobilefacenet --run_name tongji_seed42 --seed 42 --epochs 50 --batch_size 32 --eval_every 5 --lr 0.001 --wd 0.0001 --lambda_cls 1.0 --lambda_emb 2.0 --lambda_rel 2.0 --ramp_epochs 20
 ```
 
-`--dry_run` prints the sweep commands. This sweep varies the student seed and batch size with a fixed split and teacher checkpoint. The summary reports the mean and sample standard deviation of the best-validation rows by configuration.
+This writes `student_best_distill.pth`, `student_last_distill.pth`, `val_metrics.csv`, and TensorBoard logs. To repeat across multiple seeds (e.g., `42`, `44`, `46`), change `--seed` and `--run_name` accordingly.
 
-## 5. Evaluate the held-out test set
+## 5. Open-Set Verification Evaluation
 
-Evaluate the student and export its results and highest-margin verification errors.
+Evaluate the trained student and teacher on the held-out test split using [test.py](test.py):
 
 ```sh
-python test.py --backbone mobilefacenet --fusion bottleneck_gate --ckpt outputs/student_mobilefacenet/PolyU_bs8_seed42/student_best_distill.pth --palm_list data_txt/PolyU_palmprint_list.txt --vein_list data_txt/PolyU_palmvein_list.txt --pair_txt data_txt/polyu_phase2_test.txt --out_csv outputs/student_eval_polyu.csv --failure_csv outputs/student_failures_polyu.csv
+# Student evaluation
+python test.py --backbone mobilefacenet --fusion bottleneck_gate --ckpt outputs/student_mobilefacenet/tongji_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/student_eval_tongji.csv
+
+# Teacher evaluation
+python test.py --backbone resnet18 --fusion stage2 --ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/teacher_eval_tongji.csv
 ```
 
-Use the same test manifests to evaluate the teacher.
+[test.py](test.py) evaluates palmprint-only, palm-vein-only, and fused embeddings over all unordered test pairs and reports AUC, EER, ACC@EER, and TAR at FAR values of `1e-5`, `1e-4`, `1e-3`, `1e-2`, and `1e-1`.
+
+## 6. Ablation Studies & Knowledge Distillation Comparisons
+
+### Teacher fusion module ablation
+
+Variants: `concat_linear`, `cross_attention` (+CMA), `channel_adaptive` (+CAF), `full` (CMA+CAF), or `all`.
 
 ```sh
-python test.py --backbone resnet18 --fusion stage2 --ckpt outputs/teacher_resnet18/PolyU_seed42/stage2_best.pth --palm_list data_txt/PolyU_palmprint_list.txt --vein_list data_txt/PolyU_palmvein_list.txt --pair_txt data_txt/polyu_phase2_test.txt --out_csv outputs/teacher_eval_polyu.csv
+python ablation/teacher_fusion_ablation.py --variant all --list_file_palm data_txt/tongji_palmprint_list.txt --list_file_vein data_txt/tongji_palmvein_list.txt --phase2_train data_txt/tongji_phase2_train.txt --phase2_val data_txt/tongji_phase2_val.txt --save_dir outputs/ablation_teacher/tongji --seed 42
+python ablation/teacher_fusion_ablation.py --mode test --variant full --ckpt outputs/ablation_teacher/tongji/teacher_fusion_full_seed42/stage2_best.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/ablation_teacher/tongji/full_seed42_test.csv
 ```
 
-[test.py](test.py) evaluates palmprint-only, palm-vein-only and fused embeddings. It computes cosine similarity for every unordered pair of distinct test samples. Same-palm pairs are genuine and different-palm pairs are impostors. It reports AUC, EER, accuracy at the EER threshold, and TAR at FAR values of `1e-5`, `1e-4`, `1e-3`, `1e-2` and `1e-1`. The CSV stores metrics as fractions and includes TAR at the three lowest FAR values. The CSV appends one row per evaluation mode. Use a new output file for an independent run. `--device cpu --num_workers 0` is available for local evaluation.
+### Student architecture & fusion head ablation
 
-## 6. Profiling and additional experiments
+Variants: `mobile_concat`, `mobile_eca_concat`, `mobile_gate`, `mobile_eca_gate` (BGF), `mobile_eca_caf` (teacher CAF head), `all`, or `fusion_heads` (`mobile_eca_gate` and `mobile_eca_caf`).
 
 ```sh
-python lightweight_metrics.py --model teacher --device cpu --warmup 50 --iters 200
-python lightweight_metrics.py --model student --device cpu --warmup 50 --iters 200
-python scripts/plot_teacher_confidence.py --npy outputs/student_mobilefacenet/PolyU_bs8_seed42/teacher_confidence_last_epoch.npy --out outputs/teacher_confidence_hist.png
+python ablation/student_architecture_ablation.py --variant all --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/ablation_student_arch/tongji --seed 42 --epochs 50 --batch_size 32
+python ablation/student_architecture_ablation.py --variant fusion_heads --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/ablation_fusion_heads/tongji --seed 42 --epochs 50 --batch_size 32
+python ablation/student_architecture_ablation.py --mode test --variant mobile_eca_caf --ckpt outputs/ablation_fusion_heads/tongji/student_arch_mobile_eca_caf_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/ablation_fusion_heads/tongji/caf_seed42_test.csv
 ```
 
-Use `--device cuda` for GPU profiling. Report the hardware, execution device, batch size, warm-up count and measured iteration count alongside latency results.
+### Knowledge distillation baselines & objective / confidence-scale ablations
 
-| Purpose | Entry point |
-| --- | --- |
-| Teacher fusion ablations | [ablation/teacher_fusion_ablation.py](ablation/teacher_fusion_ablation.py) |
-| Student architecture ablations | [ablation/student_architecture_ablation.py](ablation/student_architecture_ablation.py) |
-| Distillation ablations | [ablation/distillation_ablation.py](ablation/distillation_ablation.py) |
-| Failure analysis and confidence plots | [reviewer_analysis.py](reviewer_analysis.py) |
+[ablation/distillation_ablation.py](ablation/distillation_ablation.py) supports three experiment groups:
 
-Each ablation script exposes its variants, dataset inputs and training or test arguments through `--help`.
+- `--variant comparison`: compares `dkd`, `fgd`, `semckd`, `rkd`, `sp`, and `full` under the same student architecture and protocol.
+- `--variant all`: ablates distillation objectives (`cls`, `emb`, `rel`, `emb_rel`, `full_no_ramp`, `full`).
+- `--variant confidence_scale`: compares relational pair weighting (`rel_uniform_matched`, `rel_confidence_matched`, `full`).
 
-## 7. Supplementary experiments
+```sh
+# KD baseline comparisons
+python ablation/distillation_ablation.py --variant comparison --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/distill_comparison/tongji --seed 42 --epochs 50 --batch_size 32
 
-### Student fusion head comparison
+# Distillation objective ablations
+python ablation/distillation_ablation.py --variant all --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/distill_ablation/tongji --seed 42 --epochs 50 --batch_size 32
 
-Use the same MobileFaceNet+ECA encoders, frozen teacher, data and full distillation objective for both runs. The two options are `mobile_eca_gate` (BGF) and `mobile_eca_caf` (the teacher's CAF module, with the same 512-dimensional output). CAF is evaluated without the teacher's separate cross-modal attention module. `--variant fusion_heads` runs both.
+# Scale-matched confidence weighting controls
+python ablation/distillation_ablation.py --variant confidence_scale --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/confidence_scale/tongji --seed 42 --epochs 50 --batch_size 32
 
-~~~sh
-python ablation/student_architecture_ablation.py --variant fusion_heads --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/fusion_heads/tongji --seed 42 --epochs 200 --batch_size 32
-python ablation/student_architecture_ablation.py --mode test --variant mobile_eca_caf --ckpt outputs/fusion_heads/tongji/student_arch_mobile_eca_caf_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/fusion_heads/tongji/caf_seed42_test.csv
-~~~
-
-Use `mobile_eca_gate` and its checkpoint for the BGF test run. For CUMT-HMD, substitute the `CUMT` manifest prefix and the corresponding teacher and output paths.
-
-### Distillation baseline comparison
-
-`--variant comparison` runs `dkd`, `fgd`, `semckd`, `rkd`, `sp` and `full`. All variants use the same teacher checkpoint, BGF student, classification loss, split, augmentation, optimizer and validation EER checkpoint selection in a comparison run. The distillation terms use the same ramp-up schedule. `--variant all` runs the original objective ablations.
-
-RKD matches normalized pair distances and triplet angles on fused embeddings with a distance-to-angle weight ratio of 1:2. SP matches row-normalized Gram matrices on those embeddings. DKD uses the fused ArcFace logits. FGD assumes the full ROI is foreground and aligns final feature maps separately by modality. SemCKD aligns four intermediate feature maps per modality using learned cross-layer attention. FGD and SemCKD adapt the earlier repository implementations to the ResNet-18 and MobileFaceNet+ECA encoders.
-
-The default baseline loss multipliers are 1 for DKD, FGD, RKD and SP and 10 for SemCKD. Set `--lambda_baseline` on individual baseline runs to override these values. The checkpoint records the run arguments and selected multiplier.
-
-~~~sh
-python ablation/distillation_ablation.py --variant comparison --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/distill_comparison/tongji --seed 42 --epochs 200 --batch_size 32
+# Evaluate any trained variant checkpoint
 python ablation/distillation_ablation.py --mode test --variant rkd --ckpt outputs/distill_comparison/tongji/distill_rkd_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/distill_comparison/tongji/rkd_seed42_test.csv
-~~~
+```
 
-Evaluate each variant with its own best-validation checkpoint and the same test manifests. For additional seeds or datasets, use the corresponding teacher checkpoint and keep it fixed across methods within each dataset and seed.
+## 7. Visualization & Complexity Profiling
 
-### Scale-matched confidence weighting
+### t-SNE feature visualization
 
-`--variant confidence_scale` runs the original `full` objective and two controls. In `rel_uniform_matched` every relational pair weight is 1. In `rel_confidence_matched` each confidence product is divided by the batch mean of the products. Both controls have mean pair weight 1. They use the same classification loss, confidence-weighted feature loss, teacher checkpoint, ramp-up and validation EER checkpoint selection. The two controls isolate pair reweighting at a common mean weight. Comparing the normalized confidence control with `full` examines the effect of the original batch-wide attenuation.
+Generate the 2x2 t-SNE comparison figure (palmprint-only, palm-vein-only, fused teacher, distilled student) using [make_tsne_2x2_from_checkpoints.py](make_tsne_2x2_from_checkpoints.py):
 
-~~~sh
-python ablation/distillation_ablation.py --variant confidence_scale --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/confidence_scale/tongji --seed 42 --epochs 200 --batch_size 32
-python ablation/distillation_ablation.py --mode test --variant rel_confidence_matched --ckpt outputs/confidence_scale/tongji/distill_rel_confidence_matched_seed42/student_best_distill.pth --palm_list data_txt/tongji_palmprint_list.txt --vein_list data_txt/tongji_palmvein_list.txt --pair_txt data_txt/tongji_phase2_test.txt --out_csv outputs/confidence_scale/tongji/rel_confidence_matched_seed42_test.csv
-~~~
+```sh
+python make_tsne_2x2_from_checkpoints.py --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --student_ckpt outputs/student_mobilefacenet/tongji_seed42/student_best_distill.pth --pair_txt data_txt/tongji_phase2_test.txt --out_dir outputs/tsne_fig --out_name tsne_tongji
+```
 
-Use the same test manifests for the other two checkpoints. Each run records the mean pair weight, raw relational loss and its weighted contribution to the objective in `relation_scale.csv`.
+### Grad-CAM response visualization
 
-### High-confidence teacher errors
+Generate teacher vs. student Grad-CAM overlays for palmprint and palm-vein inputs using [make_gradcam_from_checkpoints.py](make_gradcam_from_checkpoints.py):
 
-Run this audit with a frozen teacher checkpoint and the training and validation manifests for its classifier. Both splits use the deterministic evaluation transform. `--high_conf_threshold` defaults to 0.9.
+```sh
+python make_gradcam_from_checkpoints.py --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --student_ckpt outputs/student_mobilefacenet/tongji_seed42/student_best_distill.pth --pair_txt data_txt/tongji_phase2_test.txt --out_dir outputs/gradcam_fig --out_name gradcam_tongji
+```
 
-~~~sh
-python ablation/distillation_ablation.py --mode teacher_audit --train_list data_txt/tongji_phase2_train.txt --val_list data_txt/tongji_phase2_val.txt --teacher_ckpt outputs/teacher_resnet18/tongji_seed42/stage2_best.pth --save_dir outputs/teacher_audit/tongji --seed 42 --batch_size 32 --high_conf_threshold 0.9
-~~~
+### Model complexity and inference latency
 
-`teacher_predictions.csv` records the true and predicted class, the margin-free maximum softmax probability, the probability assigned to the true class, and the label-aware confidence actually used in training. An error is flagged as high-confidence when the margin-free prediction is wrong and its confidence reaches the threshold. `teacher_confidence_audit.csv` summarizes error counts by split and the shares of distinct unordered pairs and confidence-product weight involving at least one flagged sample. These shares span each split. The training objective uses mini-batches with augmented views.
+Measure parameters, FLOPs (via `thop`), FP32 model size, and GPU/CPU inference latency (mean, median, and P95) using [lightweight_metrics.py](lightweight_metrics.py):
 
-### CPU inference timing
+```sh
+# GPU timing
+python lightweight_metrics.py --model teacher --device cuda --batch_size 1 --input_size 224 --warmup 50 --iters 200
+python lightweight_metrics.py --model student --device cuda --batch_size 1 --input_size 224 --warmup 50 --iters 200
 
-~~~sh
+# CPU timing (1 thread or 4 threads)
 python lightweight_metrics.py --model teacher --device cpu --threads 1 --batch_size 1 --input_size 224 --warmup 50 --iters 200
 python lightweight_metrics.py --model student --device cpu --threads 1 --batch_size 1 --input_size 224 --warmup 50 --iters 200
-~~~
-
-`--threads` sets the intra-op thread count and uses one inter-op thread. Timing covers the two encoders and fusion head on preallocated input tensors. Record the CPU, thread count, batch size, mean, median and 95th-percentile latency. The script accepts `--ckpt` to load trained weights before measurement.
+python lightweight_metrics.py --model teacher --device cpu --threads 4 --batch_size 1 --input_size 224 --warmup 50 --iters 200
+python lightweight_metrics.py --model student --device cpu --threads 4 --batch_size 1 --input_size 224 --warmup 50 --iters 200
+```

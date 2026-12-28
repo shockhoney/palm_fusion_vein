@@ -1,44 +1,27 @@
-# dataset
+# Dataset and generated manifests
 data/
 data_txt/
+pretrain/
 
-# python cache
+# Python cache
 __pycache__/
-utils/__pycache__/
+*.py[cod]
 
-# local tooling
+# Local editor config
 .vscode/
-utils/file_processing/
 
-# papers
-SPIE_journal_papers__sample_manuscript_showing_style_and_formatting_specifications/
-article/
-paper/
-*PDF
-*json_files
+# Local plotting scripts
+/make_gradcam_from_checkpoints.py
+/make_tsne_2x2_from_checkpoints.py
 
-# training outputs
+# Training outputs, checkpoints, and logs
 outputs/
 outputs_distill/
 runs/
 runs_all/
 **/runs/
+logs/
 *.pth
 *.pt
 *.ckpt
 events.out.tfevents.*
-
-# local experiment scripts
-comparative_experiment/
-sem_CKD_student_mobilefacenet.py
-test-copy.py
-/make_gradcam_from_checkpoints.py
-/make_tsne_2x2_from_checkpoints.py
-/utils/datastage2.py
-/test
-
-!requirements.txt
-
-.codex
-logs/
-reviewer_results/
